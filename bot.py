@@ -325,33 +325,94 @@ async def choose_days(c: CallbackQuery, state: FSMContext):
 
 
 def make_plan(p: dict, days: int):
+    """Собирает пять приёмов пищи и масштабирует порции под суточную цель.
+
+    Важно: значения каталога предварительные. Масштабирование пересчитывает
+    КБЖУ и цену пропорционально порции, но не заменяет расчёт по граммовкам
+    отдельных ингредиентов.
+    """
     target = calorie_target(p)
-    categories = ["Завтрак", "Обед", "Ужин", "Перекус"]
     goal = p["goal"]
-    chosen = {cat: [m for m in MEALS if m["category"] == cat] for cat in categories}
+
+    # Доли суточной энергии: завтрак 25%, обед 30%, ужин 25%,
+    # два перекуса по 10%.
+    meal_slots = [
+        ("Завтрак", 0.25),
+        ("Обед", 0.30),
+        ("Ужин", 0.25),
+        ("Перекус", 0.10),
+        ("Перекус", 0.10),
+    ]
+    by_category = {
+        cat: [m for m in MEALS if m["category"] == cat]
+        for cat, _ in meal_slots
+    }
+    if any(not items for items in by_category.values()):
+        raise ValueError("В meals.py отсутствуют блюда одной из категорий")
+
     used = set()
-    chunks = [f"🍽 <b>Твоё меню на {days} дн. — {html.escape(goal.lower())}</b>",
-              f"Целевой ориентир: около {target} ккал/день\n"]
-    total_cost = total_kcal = 0
+    chunks = [
+        f"🍽 <b>Твоё меню на {days} дн. — {html.escape(goal.lower())}</b>",
+        f"Целевой ориентир: около {target} ккал/день",
+        "<i>КБЖУ и стоимость ориентировочные; размер порций адаптирован под цель.</i>\n",
+    ]
+    total_cost = 0
+    total_kcal = 0
+
     for day in range(1, days + 1):
         chunks.append(f"\n📅 <b>День {day}</b>")
-        day_cost = day_kcal = 0
-        for cat in categories:
-            options = [m for m in chosen[cat] if m["id"] not in used]
+        selected = []
+        for cat, share in meal_slots:
+            options = [m for m in by_category[cat] if m["id"] not in used]
             if not options:
-                options = chosen[cat]
-            meal = random.choice(options)
+                options = by_category[cat]
+            # Выбираем блюдо, исходная калорийность которого ближе к
+            # целевой доле при разумном размере порции.
+            desired = target * share
+            meal = min(options, key=lambda m: abs(m["kcal"] - desired))
+            selected.append((meal, share))
             used.add(meal["id"])
-            day_cost += meal["cost"]
-            day_kcal += meal["kcal"]
+
+        day_cost = day_kcal = 0
+        day_p = day_f = day_c = 0
+        rendered = []
+        # Сначала рассчитываем округлённые калории всех приёмов,
+        # последний приём компенсирует округление до ровно target.
+        scaled = []
+        for meal, share in selected:
+            factor = (target * share) / max(1, meal["kcal"])
+            scaled.append((meal, factor))
+        kcal_values = [round(meal["kcal"] * factor) for meal, factor in scaled]
+        kcal_values[-1] += target - sum(kcal_values)
+
+        for index, ((meal, factor), kcal_value) in enumerate(zip(scaled, kcal_values)):
+            protein = round(meal["protein"] * factor)
+            fat = round(meal["fat"] * factor)
+            carbs = round(meal["carbs"] * factor)
+            portion = round(meal["portion"] * factor)
+            cost = round(meal["cost"] * factor)
+            servings = max(1, round(factor * 2) / 2)
             title = html.escape(meal["name"])
             url = meal["url"]
-            chunks.append(f"\n<b>{cat}:</b> <a href=\"{url}\">{title}</a>\n"
-                          f"{meal['kcal']} ккал · Б {meal['protein']} г · Ж {meal['fat']} г · У {meal['carbs']} г\n"
-                          f"Порция: {meal['portion']} г · ~{meal['cost']} ₽")
-        chunks.append(f"\n<b>За день:</b> {day_kcal} ккал · ~{day_cost} ₽")
+            chunks.append(
+                f"\n<b>{meal['category']}:</b> <a href=\"{url}\">{title}</a>\n"
+                f"{kcal_value} ккал · Б {protein} г · Ж {fat} г · У {carbs} г\n"
+                f"Порция: примерно {portion} г · ~{cost} ₽"
+            )
+            day_kcal += kcal_value
+            day_p += protein
+            day_f += fat
+            day_c += carbs
+            day_cost += cost
+
+        chunks.append(
+            f"\n<b>Итого за день:</b> {day_kcal} / {target} ккал\n"
+            f"Б {day_p} г · Ж {day_f} г · У {day_c} г\n"
+            f"💰 Примерная стоимость: ~{day_cost} ₽"
+        )
         total_cost += day_cost
         total_kcal += day_kcal
+
     return "\n".join(chunks), total_cost, total_kcal
 
 
