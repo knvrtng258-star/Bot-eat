@@ -119,3 +119,14 @@ for i, (name, category, kcal, protein, fat, carbs, cost, portion) in enumerate(_
         "protein": protein, "fat": fat, "carbs": carbs,
         "cost": cost, "portion": portion, "url": url,
     })
+
+# Проверка структуры каталога при старте приложения.
+_REQUIRED_FIELDS = {"id", "name", "category", "kcal", "protein", "fat", "carbs", "cost", "portion", "url"}
+if len(MEALS) != 100:
+    raise ValueError(f"Ожидалось 100 блюд, найдено {len(MEALS)}")
+for _meal in MEALS:
+    missing = _REQUIRED_FIELDS - _meal.keys()
+    if missing:
+        raise ValueError(f"В блюде {_meal.get('name', '?')} отсутствуют поля: {sorted(missing)}")
+    if _meal["kcal"] <= 0 or _meal["portion"] <= 0:
+        raise ValueError(f"Некорректная калорийность или порция: {_meal['name']}")
