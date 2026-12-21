@@ -1,279 +1,379 @@
 import asyncio
+import html
 import logging
+import os
 import random
-from aiogram import Bot, Dispatcher
-from aiogram.filters import Command
+import sqlite3
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import CommandStart, Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import Message, ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
 
-TOKEN = "9171609967:AAH9uZTZrk86bAB4Z7-AQSK6RbxzZW8I_DE"
+from meals import MEALS
+
+TOKEN = os.getenv("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("Не найдена переменная BOT_TOKEN. Добавьте её в Railway → Variables.")
 
 logging.basicConfig(level=logging.INFO)
-bot = Bot(token=TOKEN)
-dp = Dispatcher()
+logger = logging.getLogger(__name__)
+DB_PATH = Path(os.getenv("DB_PATH", "bot_eat.sqlite3"))
+UI_MESSAGES = {}  # chat_id -> message_id of the single bot screen
 
-class Form(StatesGroup):
-    goal = State()
-    period = State()
-    budget = State()
-    gender = State()
+bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher(storage=MemoryStorage())
+
+ACTIVITY = {
+    "Сидячая работа": 1.2,
+    "Низкая (1–2 тренировки)": 1.375,
+    "Средняя (3–5 тренировок)": 1.55,
+    "Высокая (6–7 тренировок)": 1.725,
+    "Очень высокая": 1.9,
+}
+GOALS = {"Похудение": -300, "Поддержание": 0, "Набор массы": 250}
+
+class ProfileForm(StatesGroup):
     age = State()
     height = State()
     weight = State()
 
-meals_db = {
-    "набор": {
-        "бюджетный": {
-            "завтрак": [
-                ("Овсянка на молоке с бананом", 420, 45, "https://www.google.com/search?q=рецепт+овсянка+на+молоке+с+бананом"),
-                ("Яичница из 3 яиц с хлебом", 380, 40, "https://www.google.com/search?q=рецепт+яичница+3+яйца"),
-                ("Гречка с молоком", 390, 35, "https://www.google.com/search?q=рецепт+гречка+с+молоком"),
-                ("Творог 5% с бананом", 350, 50, "https://www.google.com/search?q=рецепт+творог+с+бананом"),
-                ("Бутерброды с сыром и яйцом", 410, 55, "https://www.google.com/search?q=рецепт+бутерброд+с+сыром+и+яйцом"),
-                ("Рисовая каша на молоке", 370, 30, "https://www.google.com/search?q=рецепт+рисовая+каша+на+молоке"),
-            ],
-            "обед": [
-                ("Курица с рисом и овощами", 580, 90, "https://www.google.com/search?q=рецепт+курица+с+рисом+и+овощами"),
-                ("Гречка с фаршем", 620, 85, "https://www.google.com/search?q=рецепт+гречка+с+фаршем"),
-                ("Макароны с курицей", 610, 80, "https://www.google.com/search?q=рецепт+макароны+с+курицей"),
-                ("Картошка с минтаем", 540, 95, "https://www.google.com/search?q=рецепт+картошка+с+минтай"),
-                ("Рис с тушёнкой", 590, 75, "https://www.google.com/search?q=рецепт+рис+с+тушенкой"),
-                ("Гречка с куриной печенью", 560, 80, "https://www.google.com/search?q=рецепт+гречка+с+куриной+печенью"),
-            ],
-            "ужин": [
-                ("Рис с куриной грудкой", 480, 75, "https://www.google.com/search?q=рецепт+рис+с+куриной+грудкой"),
-                ("Гречка с рыбными консервами", 450, 70, "https://www.google.com/search?q=рецепт+гречка+с+рыбными+консервами"),
-                ("Омлет с овощами", 320, 45, "https://www.google.com/search?q=рецепт+омлет+с+овощами"),
-                ("Творог с огурцом", 280, 50, "https://www.google.com/search?q=рецепт+творог+с+огурцом"),
-                ("Картофельное пюре с котлетой", 510, 85, "https://www.google.com/search?q=рецепт+пюре+с+котлетой"),
-                ("Макароны с сыром", 460, 60, "https://www.google.com/search?q=рецепт+макароны+с+сыром"),
-            ],
-            "перекус": [
-                ("Банан + кефир", 220, 30, "https://www.google.com/search?q=банан+и+кефир"),
-                ("Хлебцы с яйцом", 250, 35, "https://www.google.com/search?q=рецепт+хлебцы+с+яйцом"),
-                ("Яблоко + йогурт", 180, 40, "https://www.google.com/search?q=яблоко+с+йогуртом"),
-                ("Бутерброд с арахисовой пастой", 290, 45, "https://www.google.com/search?q=бутерброд+с+арахисовой+пастой"),
-                ("Творожная запеканка (небольшой кусок)", 240, 40, "https://www.google.com/search?q=рецепт+творожная+запеканка"),
-            ]
-        },
-        "обычный": {
-            "завтрак": [
-                ("Овсянка с орехами и ягодами", 480, 90, "https://www.google.com/search?q=рецепт+овсянка+с+орехами+и+ягодами"),
-                ("Яичница с сыром и тостом", 520, 85, "https://www.google.com/search?q=рецепт+яичница+с+сыром"),
-                ("Творог с мёдом и орехами", 450, 95, "https://www.google.com/search?q=творог+с+медом+и+орехами"),
-                ("Омлет с лососем", 490, 140, "https://www.google.com/search?q=рецепт+омлет+с+лососем"),
-                ("Сырники с сметаной", 510, 100, "https://www.google.com/search?q=рецепт+сырники"),
-                ("Авокадо-тост с яйцом", 470, 120, "https://www.google.com/search?q=рецепт+тост+с+авокадо+и+яйцом"),
-            ],
-            "обед": [
-                ("Куриная грудка с булгуром", 650, 130, "https://www.google.com/search?q=рецепт+куриная+грудка+с+булгуром"),
-                ("Говядина с рисом", 720, 180, "https://www.google.com/search?q=рецепт+говядина+с+рисом"),
-                ("Паста с курицей и сыром", 680, 140, "https://www.google.com/search?q=рецепт+паста+с+курицей+и+сыром"),
-                ("Сёмга с картофелем", 690, 220, "https://www.google.com/search?q=рецепт+семга+с+картофелем"),
-                ("Индейка с киноа", 630, 160, "https://www.google.com/search?q=рецепт+индейка+с+киноа"),
-                ("Стейк из говядины с овощами", 710, 250, "https://www.google.com/search?q=рецепт+стейк+из+говядины"),
-            ],
-            "ужин": [
-                ("Индейка с киноа", 520, 150, "https://www.google.com/search?q=рецепт+индейка+с+киноа"),
-                ("Запечённая рыба с овощами", 480, 160, "https://www.google.com/search?q=рецепт+запеченная+рыба+с+овощами"),
-                ("Творожная запеканка", 410, 90, "https://www.google.com/search?q=рецепт+творожная+запеканка"),
-                ("Курица с авокадо", 550, 170, "https://www.google.com/search?q=рецепт+курица+с+авокадо"),
-                ("Лосось с брокколи", 510, 210, "https://www.google.com/search?q=рецепт+лосось+с+брокколи"),
-                ("Киноа с овощами и фетой", 490, 140, "https://www.google.com/search?q=рецепт+киноа+с+овощами+и+фетой"),
-            ],
-            "перекус": [
-                ("Протеиновый коктейль", 280, 90, "https://www.google.com/search?q=как+сделать+протеиновый+коктейль"),
-                ("Орехи + банан", 320, 70, "https://www.google.com/search?q=орехи+и+банан"),
-                ("Греческий йогурт с ягодами", 260, 80, "https://www.google.com/search?q=греческий+йогурт+с+ягодами"),
-                ("Творог с орехами", 290, 75, "https://www.google.com/search?q=творог+с+орехами"),
-                ("Протеиновый батончик", 250, 85, "https://www.google.com/search?q=протеиновый+батончик"),
-            ]
-        }
-    },
-    "похудение": {
-        "бюджетный": {
-            "завтрак": [
-                ("Овсянка на воде с яблоком", 260, 30, "https://www.google.com/search?q=рецепт+овсянка+на+воде+с+яблоком"),
-                ("Омлет из 2 яиц с овощами", 240, 35, "https://www.google.com/search?q=рецепт+омлет+с+овощами"),
-                ("Творог 0% с зеленью", 170, 40, "https://www.google.com/search?q=творог+с+зеленью"),
-                ("Греческий йогурт с огурцом", 160, 45, "https://www.google.com/search?q=греческий+йогурт+с+огурцом"),
-                ("Яичный белок с помидорами", 150, 35, "https://www.google.com/search?q=яичный+белок+с+помидорами"),
-            ],
-            "обед": [
-                ("Куриная грудка с гречкой", 410, 80, "https://www.google.com/search?q=рецепт+куриная+грудка+с+гречкой"),
-                ("Минтай с овощами", 350, 85, "https://www.google.com/search?q=рецепт+минтай+с+овощами"),
-                ("Индейка с салатом", 380, 90, "https://www.google.com/search?q=рецепт+индейка+с+салатом"),
-                ("Куриный суп с овощами", 320, 70, "https://www.google.com/search?q=рецепт+куриный+суп+с+овощами"),
-                ("Гречка с курицей и овощами", 390, 85, "https://www.google.com/search?q=гречка+с+курицей+и+овощами"),
-            ],
-            "ужин": [
-                ("Творог с огурцом", 190, 40, "https://www.google.com/search?q=творог+с+огурцом"),
-                ("Овощной салат с курицей", 270, 70, "https://www.google.com/search?q=овощной+салат+с+курицей"),
-                ("Рыба на пару с брокколи", 290, 90, "https://www.google.com/search?q=рыба+на+пару+с+брокколи"),
-                ("Запечённые овощи с курицей", 280, 80, "https://www.google.com/search?q=запеченные+овощи+с+курицей"),
-                ("Салат из капусты с яйцом", 210, 40, "https://www.google.com/search?q=салат+из+капусты+с+яйцом"),
-            ],
-            "перекус": [
-                ("Яблоко", 80, 15, "https://www.google.com/search?q=яблоко"),
-                ("Морковь", 45, 10, "https://www.google.com/search?q=морковь"),
-                ("Кефир 1%", 90, 25, "https://www.google.com/search?q=кефир+1%"),
-                ("Огурец", 30, 12, "https://www.google.com/search?q=огурец"),
-                ("Горсть ягод", 60, 35, "https://www.google.com/search?q=свежие+ягоды"),
-            ]
-        },
-        "обычный": {
-            "завтрак": [
-                ("Омлет с авокадо", 320, 110, "https://www.google.com/search?q=рецепт+омлет+с+авокадо"),
-                ("Творог с ягодами", 240, 80, "https://www.google.com/search?q=творог+с+ягодами"),
-                ("Яичный белок с овощами", 210, 60, "https://www.google.com/search?q=яичный+белок+с+овощами"),
-                ("Греческий йогурт с чиа и ягодами", 250, 95, "https://www.google.com/search?q=греческий+йогурт+с+чиа"),
-                ("Тост с авокадо и яйцом пашот", 340, 120, "https://www.google.com/search?q=тост+с+авокадо+и+яйцом+пашот"),
-            ],
-            "обед": [
-                ("Индейка с киноа и овощами", 420, 150, "https://www.google.com/search?q=индейка+с+киноа+и+овощами"),
-                ("Сёмга с салатом", 450, 200, "https://www.google.com/search?q=семга+с+салатом"),
-                ("Куриная грудка с булгуром", 400, 120, "https://www.google.com/search?q=куриная+грудка+с+булгуром"),
-                ("Тунец с овощным салатом", 380, 140, "https://www.google.com/search?q=тунец+с+овощным+салатом"),
-                ("Киноа с курицей и овощами", 410, 130, "https://www.google.com/search?q=киноа+с+курицей"),
-            ],
-            "ужин": [
-                ("Запечённая рыба с овощами", 310, 160, "https://www.google.com/search?q=запеченная+рыба+с+овощами"),
-                ("Индейка с салатом", 290, 110, "https://www.google.com/search?q=индейка+с+салатом"),
-                ("Тофу с овощами", 260, 90, "https://www.google.com/search?q=тофу+с+овощами"),
-                ("Лосось на пару с брокколи", 340, 190, "https://www.google.com/search?q=лосось+на+пару+с+брокколи"),
-                ("Куриная грудка с спаржей", 300, 140, "https://www.google.com/search?q=куриная+грудка+с+спаржей"),
-            ],
-            "перекус": [
-                ("Греческий йогурт", 130, 60, "https://www.google.com/search?q=греческий+йогурт"),
-                ("Горсть миндаля", 180, 70, "https://www.google.com/search?q=миндаль"),
-                ("Протеиновый батончик", 160, 80, "https://www.google.com/search?q=протеиновый+батончик"),
-                ("Творог 0% с ягодами", 150, 65, "https://www.google.com/search?q=творог+0+с+ягодами"),
-                ("Авокадо", 160, 90, "https://www.google.com/search?q=авокадо"),
-            ]
-        }
-    }
-}
 
-def calculate_calories(gender: str, age: int, height: int, weight: int, goal: str) -> int:
-    if gender == "Мужской":
-        bmr = 10 * weight + 6.25 * height - 5 * age + 5
+def db():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def init_db():
+    with db() as con:
+        con.execute("""CREATE TABLE IF NOT EXISTS profiles (
+            user_id INTEGER PRIMARY KEY, gender TEXT NOT NULL, age INTEGER NOT NULL,
+            height INTEGER NOT NULL, weight REAL NOT NULL, activity TEXT NOT NULL,
+            goal TEXT NOT NULL)""")
+
+
+def save_profile(user_id: int, data: dict):
+    with db() as con:
+        con.execute("""INSERT INTO profiles VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET gender=excluded.gender, age=excluded.age,
+        height=excluded.height, weight=excluded.weight, activity=excluded.activity,
+        goal=excluded.goal""", (user_id, data["gender"], data["age"], data["height"],
+                                   data["weight"], data["activity"], data["goal"]))
+
+
+def get_profile(user_id: int):
+    with db() as con:
+        row = con.execute("SELECT * FROM profiles WHERE user_id=?", (user_id,)).fetchone()
+        return dict(row) if row else None
+
+
+def calorie_target(p: dict) -> int:
+    if p["gender"] == "Мужской":
+        bmr = 10 * p["weight"] + 6.25 * p["height"] - 5 * p["age"] + 5
     else:
-        bmr = 10 * weight + 6.25 * height - 5 * age - 161
-    tdee = bmr * 1.375
-    return int(tdee + 300) if goal == "Набор массы" else int(tdee - 400)
+        bmr = 10 * p["weight"] + 6.25 * p["height"] - 5 * p["age"] - 161
+    tdee = bmr * ACTIVITY[p["activity"]]
+    return max(1200, round(tdee + GOALS[p["goal"]]))
 
-def generate_day_plan(goal: str, budget: str, day_num: int) -> tuple[str, int]:
-    goal_key = "набор" if goal == "Набор массы" else "похудение"
-    budget_key = "бюджетный" if budget == "Бюджетный" else "обычный"
-    data = meals_db[goal_key][budget_key]
-    
-    text = f"📅 <b>День {day_num}</b>\n\n"
-    day_cost = 0
-    
-    for meal_type in ["завтрак", "обед", "ужин", "перекус"]:
-        name, cal, cost, link = random.choice(data[meal_type])
-        text += f"<b>{meal_type.capitalize()}:</b> <a href='{link}'>{name}</a> — {cal} ккал\n"
-        day_cost += cost
-    
-    return text, day_cost
 
-goal_kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Набор массы")], [KeyboardButton(text="Похудение")]], resize_keyboard=True)
-period_kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="1 день")], [KeyboardButton(text="3 дня")], [KeyboardButton(text="7 дней")]], resize_keyboard=True)
-budget_kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Бюджетный")], [KeyboardButton(text="Обычный")]], resize_keyboard=True)
-gender_kb = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="Мужской")], [KeyboardButton(text="Женский")]], resize_keyboard=True)
+def main_menu():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🍽 Составить меню", callback_data="menu")],
+        [InlineKeyboardButton(text="🔥 Моя норма КБЖУ", callback_data="stats"),
+         InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="ℹ️ О боте", callback_data="about")],
+    ])
 
-@dp.message(Command("start"))
-async def cmd_start(message: Message, state: FSMContext):
+
+def profile_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Мужской", callback_data="gender:Мужской"),
+         InlineKeyboardButton(text="Женский", callback_data="gender:Женский")],
+        [InlineKeyboardButton(text="↩️ В меню", callback_data="home")],
+    ])
+
+
+def activity_keyboard():
+    rows = [[InlineKeyboardButton(text=k, callback_data=f"activity:{k}")] for k in ACTIVITY]
+    rows.append([InlineKeyboardButton(text="↩️ В меню", callback_data="home")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def goal_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Похудение", callback_data="goal:Похудение")],
+        [InlineKeyboardButton(text="Поддержание", callback_data="goal:Поддержание")],
+        [InlineKeyboardButton(text="Набор массы", callback_data="goal:Набор массы")],
+    ])
+
+
+def period_keyboard():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1 день", callback_data="days:1"),
+         InlineKeyboardButton(text="3 дня", callback_data="days:3"),
+         InlineKeyboardButton(text="7 дней", callback_data="days:7")],
+        [InlineKeyboardButton(text="↩️ В меню", callback_data="home")],
+    ])
+
+
+async def show(target, text: str, markup=None):
+    """Keep one bot message per chat and edit it on every screen change."""
+    if isinstance(target, CallbackQuery):
+        chat_id = target.message.chat.id
+        message_id = target.message.message_id
+        UI_MESSAGES[chat_id] = message_id
+        try:
+            await target.message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+        except Exception as e:
+            if "message is not modified" not in str(e).lower():
+                logger.warning("Не удалось обновить сообщение: %s", e)
+        await target.answer()
+        return
+
+    chat_id = target.chat.id
+    message_id = UI_MESSAGES.get(chat_id)
+    if message_id:
+        try:
+            await bot.edit_message_text(text, chat_id=chat_id, message_id=message_id,
+                                        reply_markup=markup, disable_web_page_preview=True)
+            return
+        except Exception as e:
+            if "message is not modified" in str(e).lower():
+                return
+            logger.info("Создаю новый экран после ошибки редактирования: %s", e)
+    sent = await target.answer(text, reply_markup=markup, disable_web_page_preview=True)
+    UI_MESSAGES[chat_id] = sent.message_id
+
+
+async def home(target, user_id: int):
+    p = get_profile(user_id)
+    note = "Профиль заполнен ✅" if p else "Сначала заполни профиль, чтобы получить персональный расчёт."
+    await show(target, f"🥗 <b>Bot-eat — персональное питание</b>\n\n{note}\n\nВыбери действие:", main_menu())
+
+
+@dp.message(CommandStart())
+async def start(message: Message, state: FSMContext):
     await state.clear()
-    await message.answer("Привет! Я помогу составить план питания.\n\nВыбери цель:", reply_markup=goal_kb)
-    await state.set_state(Form.goal)
+    sent = await message.answer("🥗 <b>Bot-eat — персональное питание</b>\n\nПомогу рассчитать ориентир калорий и составить меню.\n\nНажми кнопку ниже:", reply_markup=main_menu())
+    UI_MESSAGES[message.chat.id] = sent.message_id
+    # Удаляем команду пользователя, если Telegram разрешает это в данном чате.
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
-@dp.message(Form.goal)
-async def process_goal(message: Message, state: FSMContext):
-    if message.text not in ["Набор массы", "Похудение"]:
-        return await message.answer("Выбери кнопку")
-    await state.update_data(goal=message.text)
-    await message.answer("На сколько дней нужен план?", reply_markup=period_kb)
-    await state.set_state(Form.period)
 
-@dp.message(Form.period)
-async def process_period(message: Message, state: FSMContext):
-    mapping = {"1 день": 1, "3 дня": 3, "7 дней": 7}
-    if message.text not in mapping:
-        return await message.answer("Выбери кнопку")
-    await state.update_data(days=mapping[message.text])
-    await message.answer("Выбери бюджет:", reply_markup=budget_kb)
-    await state.set_state(Form.budget)
+@dp.message(Command("menu"))
+async def menu_command(message: Message):
+    await home(message, message.from_user.id)
+    try:
+        await message.delete()
+    except Exception:
+        pass
 
-@dp.message(Form.budget)
-async def process_budget(message: Message, state: FSMContext):
-    if message.text not in ["Бюджетный", "Обычный"]:
-        return await message.answer("Выбери кнопку")
-    await state.update_data(budget=message.text)
-    await message.answer("Укажи пол:", reply_markup=gender_kb)
-    await state.set_state(Form.gender)
 
-@dp.message(Form.gender)
-async def process_gender(message: Message, state: FSMContext):
-    if message.text not in ["Мужской", "Женский"]:
-        return await message.answer("Выбери кнопку")
-    await state.update_data(gender=message.text)
-    await message.answer("Введи возраст (числом):", reply_markup=ReplyKeyboardRemove())
-    await state.set_state(Form.age)
+@dp.callback_query(F.data == "home")
+async def go_home(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await home(c, c.from_user.id)
 
-@dp.message(Form.age)
-async def process_age(message: Message, state: FSMContext):
-    if not message.text.isdigit():
-        return await message.answer("Введи только число")
-    await state.update_data(age=int(message.text))
-    await message.answer("Введи рост в см:")
-    await state.set_state(Form.height)
 
-@dp.message(Form.height)
-async def process_height(message: Message, state: FSMContext):
-    if not message.text.isdigit():
-        return await message.answer("Введи только число")
-    await state.update_data(height=int(message.text))
-    await message.answer("Введи вес в кг:")
-    await state.set_state(Form.weight)
+@dp.callback_query(F.data == "profile")
+async def profile_start(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.update_data(step="gender")
+    await show(c, "👤 <b>Настройка профиля</b>\n\nВыбери пол:", profile_keyboard())
 
-@dp.message(Form.weight)
-async def process_weight(message: Message, state: FSMContext):
-    if not message.text.isdigit():
-        return await message.answer("Введи только число")
 
+@dp.callback_query(F.data.startswith("gender:"))
+async def choose_gender(c: CallbackQuery, state: FSMContext):
+    gender = c.data.split(":", 1)[1]
+    await state.update_data(gender=gender)
+    await state.set_state(ProfileForm.age)
+    await show(c, "Сколько тебе полных лет? Отправь число сообщением.")
+
+
+@dp.message(ProfileForm.age)
+async def age_input(m: Message, state: FSMContext):
+    try:
+        age = int(m.text.strip())
+        if not 18 <= age <= 100:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await show(m, "Введи возраст числом от 18 до 100.")
+        return
+    await state.update_data(age=age)
+    await state.set_state(ProfileForm.height)
+    await show(m, "Укажи рост в сантиметрах, например 175.")
+    try: await m.delete()
+    except Exception: pass
+
+
+@dp.message(ProfileForm.height)
+async def height_input(m: Message, state: FSMContext):
+    try:
+        height = int(m.text.strip())
+        if not 120 <= height <= 230:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await show(m, "Введи рост числом от 120 до 230 см.")
+        return
+    await state.update_data(height=height)
+    await state.set_state(ProfileForm.weight)
+    await show(m, "Укажи вес в килограммах, например 72.5.")
+    try: await m.delete()
+    except Exception: pass
+
+
+@dp.message(ProfileForm.weight)
+async def weight_input(m: Message, state: FSMContext):
+    try:
+        weight = float(m.text.replace(",", ".").strip())
+        if not 35 <= weight <= 250:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await show(m, "Введи вес числом от 35 до 250 кг.")
+        return
+    await state.update_data(weight=weight)
+    await state.set_state(None)
+    await show(m, "Выбери уровень физической активности:", activity_keyboard())
+    await state.update_data(weight=weight)
+    try: await m.delete()
+    except Exception: pass
+
+
+@dp.callback_query(F.data.startswith("activity:"))
+async def choose_activity(c: CallbackQuery, state: FSMContext):
+    activity = c.data.split(":", 1)[1]
     data = await state.get_data()
-    weight = int(message.text)
-    calories = calculate_calories(data["gender"], data["age"], data["height"], weight, data["goal"])
-
-    await message.answer(
-        f"🎯 Цель: <b>{data['goal']}</b>\n"
-        f"📅 Период: <b>{data['days']} дн.</b>\n"
-        f"💰 Бюджет: <b>{data['budget']}</b>\n"
-        f"🔥 Норма калорий: <b>{calories} ккал/день</b>\n\n"
-        f"Загружаю план питания...",
-        parse_mode="HTML"
-    )
-
-    total_cost = 0
-    for day in range(1, data["days"] + 1):
-        day_text, day_cost = generate_day_plan(data["goal"], data["budget"], day)
-        total_cost += day_cost
-        await message.answer(day_text, parse_mode="HTML", disable_web_page_preview=True)
-        await asyncio.sleep(0.3)
-
-    avg = total_cost // data["days"]
-    await message.answer(
-        f"💵 Примерная стоимость: <b>~{avg} ₽/день</b>\n"
-        f"Всего за период: <b>~{total_cost} ₽</b>\n\n"
-        f"Начать заново — /start",
-        parse_mode="HTML"
-    )
+    data["activity"] = activity
+    if not all(k in data for k in ("gender", "age", "height", "weight")):
+        await show(c, "Не хватает данных профиля. Начни заполнение заново.", main_menu())
+        await state.clear()
+        return
+    data["goal"] = "Поддержание"
+    save_profile(c.from_user.id, data)
     await state.clear()
+    p = get_profile(c.from_user.id)
+    await show(c, profile_text(p), InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🎯 Выбрать цель и меню", callback_data="menu")],
+        [InlineKeyboardButton(text="↩️ Главное меню", callback_data="home")],
+    ]))
+
+
+def profile_text(p):
+    return ("✅ <b>Профиль сохранён</b>\n\n"
+            f"Пол: {p['gender']}\nВозраст: {p['age']}\nРост: {p['height']} см\n"
+            f"Вес: {p['weight']:g} кг\nАктивность: {p['activity']}\n\n"
+            "Теперь можно рассчитать рацион.")
+
+
+@dp.callback_query(F.data == "stats")
+async def stats(c: CallbackQuery):
+    p = get_profile(c.from_user.id)
+    if not p:
+        await show(c, "Сначала заполни профиль.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Заполнить профиль", callback_data="profile")]]))
+        return
+    kcal = calorie_target(p)
+    # Это ориентир, а не медицинское назначение. Распределение БЖУ — стартовая оценка.
+    protein = round(p["weight"] * (1.8 if p["goal"] == "Набор массы" else 1.6))
+    fat = round(kcal * 0.27 / 9)
+    carbs = max(0, round((kcal - protein * 4 - fat * 9) / 4))
+    await show(c, f"🔥 <b>Твой ориентир на день</b>\n\nКалории: <b>{kcal} ккал</b>\nБелки: {protein} г\nЖиры: {fat} г\nУглеводы: {carbs} г\n\n<i>Расчёт ориентировочный по формуле Миффлина — Сан Жеора. При заболеваниях, беременности, возрасте до 18 лет и расстройствах пищевого поведения нужен индивидуальный совет специалиста.</i>", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ В меню", callback_data="home")]]))
+
+
+@dp.callback_query(F.data == "menu")
+async def menu_start(c: CallbackQuery):
+    p = get_profile(c.from_user.id)
+    if not p:
+        await show(c, "Сначала заполни профиль — это нужно для расчёта калорий.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="👤 Заполнить профиль", callback_data="profile")]]))
+        return
+    await show(c, "Выбери цель:", goal_keyboard())
+
+
+@dp.callback_query(F.data.startswith("goal:"))
+async def choose_goal(c: CallbackQuery, state: FSMContext):
+    goal = c.data.split(":", 1)[1]
+    await state.update_data(menu_goal=goal)
+    await show(c, "На сколько дней составить меню?", period_keyboard())
+
+
+@dp.callback_query(F.data.startswith("days:"))
+async def choose_days(c: CallbackQuery, state: FSMContext):
+    days = int(c.data.split(":", 1)[1])
+    data = await state.get_data()
+    goal = data.get("menu_goal", "Поддержание")
+    p = get_profile(c.from_user.id)
+    if not p:
+        await show(c, "Профиль не найден. Заполни его заново.", main_menu())
+        return
+    p["goal"] = goal
+    save_profile(c.from_user.id, p)
+    plan, total_cost, total_kcal = make_plan(p, days)
+    await show(c, plan + f"\n\n<b>Итого за {days} дн.:</b> ~{total_cost} ₽\nСредняя стоимость: ~{round(total_cost/days)} ₽/день\nСредняя калорийность: ~{round(total_kcal/days)} ккал/день\n\n<i>Цены и КБЖУ ориентировочные; фактические значения зависят от бренда, региона и веса продуктов.</i>", InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🔄 Составить другое меню", callback_data="menu")],
+        [InlineKeyboardButton(text="👤 Изменить профиль", callback_data="profile")],
+        [InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")],
+    ]))
+
+
+def make_plan(p: dict, days: int):
+    target = calorie_target(p)
+    categories = ["Завтрак", "Обед", "Ужин", "Перекус"]
+    goal = p["goal"]
+    chosen = {cat: [m for m in MEALS if m["category"] == cat] for cat in categories}
+    used = set()
+    chunks = [f"🍽 <b>Твоё меню на {days} дн. — {html.escape(goal.lower())}</b>",
+              f"Целевой ориентир: около {target} ккал/день\n"]
+    total_cost = total_kcal = 0
+    for day in range(1, days + 1):
+        chunks.append(f"\n📅 <b>День {day}</b>")
+        day_cost = day_kcal = 0
+        for cat in categories:
+            options = [m for m in chosen[cat] if m["id"] not in used]
+            if not options:
+                options = chosen[cat]
+            meal = random.choice(options)
+            used.add(meal["id"])
+            day_cost += meal["cost"]
+            day_kcal += meal["kcal"]
+            title = html.escape(meal["name"])
+            url = meal["url"]
+            chunks.append(f"\n<b>{cat}:</b> <a href=\"{url}\">{title}</a>\n"
+                          f"{meal['kcal']} ккал · Б {meal['protein']} г · Ж {meal['fat']} г · У {meal['carbs']} г\n"
+                          f"Порция: {meal['portion']} г · ~{meal['cost']} ₽")
+        chunks.append(f"\n<b>За день:</b> {day_kcal} ккал · ~{day_cost} ₽")
+        total_cost += day_cost
+        total_kcal += day_kcal
+    return "\n".join(chunks), total_cost, total_kcal
+
+
+@dp.callback_query(F.data == "about")
+async def about(c: CallbackQuery):
+    await show(c, "🥗 <b>Bot-eat</b>\n\nБот помогает составить примерный рацион, показывает КБЖУ блюд, ориентировочную стоимость и ссылки на рецепты.\n\nДанные питания и цены справочные, не заменяют консультацию врача или диетолога.", InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="↩️ В меню", callback_data="home")]]))
+
+
+@dp.message()
+async def cleanup_unexpected(m: Message):
+    # Не оставляем в чате случайные сообщения вне анкеты.
+    try:
+        await m.delete()
+    except Exception:
+        pass
+
 
 async def main():
+    init_db()
+    logger.info("Bot-eat запущен")
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())
